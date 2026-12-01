@@ -1,14 +1,14 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "draft": true,
+  "skip-changelog": true,
   "packages": {
     ".": {
       "component": "ruby",
       "release-type": "ruby",
       "package-name": "pyroscope",
-      "changelog-path": "CHANGELOG.md",
       "include-v-in-tag": false,
       "include-component-in-tag": true,
-      "skip-github-release": true,
       "changelog-sections": [
         {"type": "feat", "section": "Features"},
         {"type": "fix", "section": "Bug Fixes"},
@@ -24,6 +24,11 @@
         {
           "type": "generic",
           "path": "ext/rbspy/Cargo.toml"
+        },
+        {
+          "type": "toml",
+          "path": "ext/rbspy/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value==\"ffiruby\")].version"
         },
         {
           "type": "generic",

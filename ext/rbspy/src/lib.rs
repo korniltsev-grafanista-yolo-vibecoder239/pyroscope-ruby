@@ -1,4 +1,17 @@
-mod backend;
+pub use crate::pyroscope::PyroscopeAgent;
+pub use error::{PyroscopeError, Result};
+
+pub mod backend;
+pub mod encode;
+pub mod error;
+pub mod ffikit;
+pub mod pyroscope;
+pub mod session;
+pub mod timer;
+
+mod rbspy_backend;
+mod utils;
+pub use utils::ThreadId;
 
 use rbspy::sampler::Sampler;
 use remoteprocess::Pid;
@@ -6,18 +19,21 @@ use std::env;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 
-use crate::backend::Rbspy;
-use pyroscope::backend::{BackendConfig, BackendImpl, Report, StackFrame, Tag};
-use pyroscope::pyroscope::PyroscopeAgentBuilder;
+use crate::backend::{BackendConfig, BackendImpl, Report, StackFrame, Tag};
+use crate::pyroscope::PyroscopeAgentBuilder;
+use crate::rbspy_backend::Rbspy;
 
 const LOG_TAG: &str = "Pyroscope::rbspy::ffi";
 const RBSPY_NAME: &str = "rbspy";
 const RBSPY_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-pub fn transform_report(report: Report) -> Report {
-    let cwd = env::current_dir().unwrap();
-    let cwd = cwd.to_str().unwrap_or("");
+fn transform_report_with_current_dir(report: Report) -> Report {
+    let cwd = env::current_dir().ok();
+    let cwd = cwd.as_deref().and_then(|p| p.to_str());
+    transform_report(report, cwd)
+}
 
+pub fn transform_report(report: Report, cwd: Option<&str>) -> Report {
     let data = report
         .data
         .iter()
@@ -28,8 +44,11 @@ pub fn transform_report(report: Report) -> Report {
                 .map(|frame| {
                     let frame = frame.to_owned();
                     let mut s = frame.filename.unwrap();
-                    if let Some(i) = s.find(cwd) {
-                        s = s[(i + cwd.len() + 1)..].to_string();
+                    let stripped = cwd
+                        .and_then(|c| s.strip_prefix(c))
+                        .and_then(|rest| rest.strip_prefix('/'));
+                    if let Some(rest) = stripped {
+                        s = rest.to_string();
                     } else if let Some(i) = s.find("/gems/") {
                         s = s[(i + 1)..].to_string();
                     } else if let Some(i) = s.find("/ruby/") {
@@ -104,6 +123,8 @@ pub unsafe extern "C" fn initialize_agent(
     oncpu: bool,
     report_pid: bool,
     report_thread_id: bool,
+    runtime_name: *const c_char,
+    runtime_version: *const c_char,
     tags: *const c_char,
     tenant_id: *const c_char,
     http_headers_json: *const c_char,
@@ -124,6 +145,16 @@ pub unsafe extern "C" fn initialize_agent(
         .to_string();
 
     let basic_auth_password = unsafe { CStr::from_ptr(basic_auth_password) }
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let runtime_name = unsafe { CStr::from_ptr(runtime_name) }
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let runtime_version = unsafe { CStr::from_ptr(runtime_version) }
         .to_str()
         .unwrap()
         .to_string();
@@ -165,8 +196,9 @@ pub unsafe extern "C" fn initialize_agent(
         RBSPY_VERSION,
         rbspy,
     )
-    .func(transform_report)
-    .tags(tags);
+    .func(transform_report_with_current_dir)
+    .tags(tags)
+    .runtime(runtime_name, runtime_version);
 
     if !basic_auth_user.is_empty() && !basic_auth_password.is_empty() {
         agent_builder = agent_builder.basic_auth(basic_auth_user, basic_auth_password);
@@ -176,28 +208,28 @@ pub unsafe extern "C" fn initialize_agent(
         agent_builder = agent_builder.tenant_id(tenant_id);
     }
 
-    let http_headers = pyroscope::pyroscope::parse_http_headers_json(http_headers_json);
+    let http_headers = crate::pyroscope::parse_http_headers_json(http_headers_json);
     match http_headers {
         Ok(http_headers) => {
             agent_builder = agent_builder.http_headers(http_headers);
         }
         Err(e) => match e {
-            pyroscope::PyroscopeError::Json(e) => {
+            crate::PyroscopeError::Json(e) => {
                 log::error!(target: LOG_TAG, "parse_http_headers_json error {}", e);
             }
-            pyroscope::PyroscopeError::AdHoc(e) => {
+            crate::PyroscopeError::AdHoc(e) => {
                 log::error!(target: LOG_TAG, "parse_http_headers_json {}", e);
             }
             _ => {}
         },
     }
 
-    pyroscope::ffikit::run(agent_builder).is_ok()
+    crate::ffikit::run(agent_builder).is_ok()
 }
 
 #[no_mangle]
 pub extern "C" fn drop_agent() -> bool {
-    pyroscope::ffikit::send(pyroscope::ffikit::Signal::Kill).is_ok()
+    crate::ffikit::send(crate::ffikit::Signal::Kill).is_ok()
 }
 
 #[no_mangle]
@@ -210,8 +242,8 @@ pub unsafe extern "C" fn add_thread_tag(key: *const c_char, value: *const c_char
         .unwrap()
         .to_owned();
 
-    pyroscope::ffikit::send(pyroscope::ffikit::Signal::AddThreadTag(
-        backend::self_thread_id(),
+    crate::ffikit::send(crate::ffikit::Signal::AddThreadTag(
+        rbspy_backend::self_thread_id(),
         Tag { key, value },
     ))
     .is_ok()
@@ -227,8 +259,8 @@ pub unsafe extern "C" fn remove_thread_tag(key: *const c_char, value: *const c_c
         .unwrap()
         .to_owned();
 
-    pyroscope::ffikit::send(pyroscope::ffikit::Signal::RemoveThreadTag(
-        backend::self_thread_id(),
+    crate::ffikit::send(crate::ffikit::Signal::RemoveThreadTag(
+        rbspy_backend::self_thread_id(),
         Tag { key, value },
     ))
     .is_ok()
@@ -253,6 +285,65 @@ fn string_to_tags(tags: &str) -> Vec<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::backend::{Report, StackFrame, StackTrace};
+    use std::collections::HashMap;
+
+    fn report_with_filename(filename: &str) -> Report {
+        let stacktrace = StackTrace {
+            frames: vec![StackFrame {
+                filename: Some(filename.to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        Report::new(HashMap::from([(stacktrace, 1)]))
+    }
+
+    fn transformed_filename(report: Report) -> String {
+        let (stacktrace, _) = report.data.iter().next().unwrap();
+        stacktrace.frames[0].filename.clone().unwrap()
+    }
+
+    #[test]
+    fn transform_report_does_not_panic_when_cwd_is_a_suffix_of_filename() {
+        let report = report_with_filename("bin/rails");
+        let out = transform_report(report, Some("/rails"));
+        assert_eq!(transformed_filename(out), "bin/rails");
+    }
+
+    #[test]
+    fn transform_report_strips_cwd_prefix() {
+        let report = report_with_filename("/rails/app/models/user.rb");
+        let out = transform_report(report, Some("/rails"));
+        assert_eq!(transformed_filename(out), "app/models/user.rb");
+    }
+
+    #[test]
+    fn transform_report_rewrites_gems_path() {
+        let report =
+            report_with_filename("/usr/local/bundle/gems/activerecord-7.0.0/lib/active_record.rb");
+        let out = transform_report(report, None);
+        assert_eq!(
+            transformed_filename(out),
+            "gems/activerecord-7.0.0/lib/active_record.rb",
+        );
+    }
+
+    #[test]
+    fn transform_report_rewrites_ruby_stdlib_path() {
+        let report = report_with_filename("/usr/local/lib/ruby/3.3.0/json/common.rb");
+        let out = transform_report(report, None);
+        assert_eq!(transformed_filename(out), "json/common.rb");
+    }
+
+    #[test]
+    fn transform_report_leaves_unrelated_filename_unchanged() {
+        let report = report_with_filename("/tmp/unrelated.rb");
+        let out = transform_report(report, Some("/app"));
+        assert_eq!(transformed_filename(out), "/tmp/unrelated.rb");
+    }
+
     #[test]
     fn test_cargo_version_matches_ruby_version() {
         let cargo_version = env!("CARGO_PKG_VERSION");

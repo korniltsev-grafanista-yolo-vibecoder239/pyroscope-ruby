@@ -12,35 +12,176 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      id-token: write
     outputs:
       pr: ${{ steps.rp.outputs.pr }}
+      release_created: ${{ steps.rp.outputs.release_created }}
+      tag_name: ${{ steps.rp.outputs.tag_name }}
+      sha: ${{ steps.rp.outputs.sha }}
     steps:
+      - id: get-github-app-token
+        uses: grafana/shared-workflows/actions/create-github-app-token@5bbb526b1728ca57fbe1750c4c27ab6ab06171c2 # create-github-app-token/v1.0
+        with:
+          github_app: pyroscope-development-app
       - id: rp
-        uses: googleapis/release-please-action@16a9c90856f42705d54a6fda1823352bdc62cf38 # v4
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          token: ${{ steps.get-github-app-token.outputs.token }}
+          skip-github-pull-request: >-
+            ${{ contains(github.event.head_commit.message, 'chore(main): release ruby') }}
 
-  update-lockfile:
-    needs: release-please
-    if: needs.release-please.outputs.pr != ''
-    runs-on: ubuntu-latest
+  ruby-release-linux:
     permissions:
       contents: write
+      id-token: write
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            runs-on: ${{ github.repository_owner == 'grafana' && 'ubuntu-x64-large' || 'ubuntu-latest' }}
+            make-target: linux/amd64
+          - name: linux-arm64
+            runs-on: ${{ github.repository_owner == 'grafana' && 'ubuntu-arm64-large' || 'ubuntu-24.04-arm' }}
+            make-target: linux/arm64
+    name: Release ruby linux - ${{ matrix.name }}
+    runs-on: ${{ matrix.runs-on }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: release-please--branches--main--components--ruby
+          ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false
+      - run: make ${{ matrix.make-target }}
+      - name: Upload release artifact
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ needs.release-please.outputs.tag_name }}" pkg/*.gem --clobber
+      - uses: rubygems/configure-rubygems-credentials@762a4b77c3300434bb57c7ce80b20e36231927aa # v2.0.0
+      - uses: ruby/setup-ruby@afeafc3d1ab54a631816aba4c914a0081c12ff2f # v1.310.0
+        with:
+          ruby-version: '4.0.5'
+          bundler: default
+      - name: Publish to RubyGems
+        run: |
+          set -ex
+          for gem in pkg/*.gem; do
+            gem push "${gem}"
+            sleep 5
+          done
+
+  ruby-release-macos:
+    permissions:
+      contents: write
+      id-token: write
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - macos-version: "15"
+            target: x86_64-apple-darwin
+            mk-arch: amd64
+          - macos-version: "15"
+            target: aarch64-apple-darwin
+            mk-arch: arm64
+
+    name: macOS - ${{ matrix.target }}
+    runs-on: macos-${{ matrix.macos-version }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false
+      - uses: ruby/setup-ruby@afeafc3d1ab54a631816aba4c914a0081c12ff2f # v1.310.0
+        with:
+          ruby-version: '4.0.5'
+          bundler: default
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
         with:
-          toolchain: stable
-      - name: Update Cargo.lock
-        run: cargo update --workspace
-        working-directory: ext/rbspy
-      - name: Commit and push if changed
+          toolchain: 1.99.1
+          target: ${{ matrix.target }}
+      - run: make mac/${{ matrix.mk-arch }}
+      - name: Upload release artifact
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ needs.release-please.outputs.tag_name }}" pkg/*.gem --clobber
+      - uses: rubygems/configure-rubygems-credentials@762a4b77c3300434bb57c7ce80b20e36231927aa # v2.0.0
+      - name: Publish to RubyGems
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add ext/rbspy/Cargo.lock
-          git diff --cached --quiet || git commit -m "chore: update Cargo.lock"
-          git push
+          set -ex
+          for gem in pkg/*.gem; do
+            gem push "${gem}"
+            sleep 5
+          done
+
+  ruby-release-source:
+    permissions:
+      contents: write
+      id-token: write
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    name: source
+    runs-on: ${{ github.repository_owner == 'grafana' && 'ubuntu-x64-small' || 'ubuntu-latest' }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false
+      - uses: ruby/setup-ruby@afeafc3d1ab54a631816aba4c914a0081c12ff2f # v1.310.0
+        with:
+          ruby-version: '4.0.5'
+          bundler: default
+      - name: Install bundles
+        run: bundle
+      - name: Build source gem
+        run: rake source:gem
+      - name: Upload release artifact
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ needs.release-please.outputs.tag_name }}" pkg/*.gem --clobber
+      - uses: rubygems/configure-rubygems-credentials@762a4b77c3300434bb57c7ce80b20e36231927aa # v2.0.0
+      - name: Publish to RubyGems
+        run: |
+          set -ex
+          for gem in pkg/*.gem; do
+            gem push "${gem}"
+            sleep 5
+          done
+
+  publish-github-release:
+    permissions:
+      contents: write
+    name: Publish GitHub release
+    needs:
+      - release-please
+      - ruby-release-linux
+      - ruby-release-macos
+      - ruby-release-source
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ${{ github.repository_owner == 'grafana' && 'ubuntu-x64-small' || 'ubuntu-latest' }}
+    steps:
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api \
+            --method POST \
+            "repos/${{ github.repository }}/releases/generate-notes" \
+            -f tag_name='${{ needs.release-please.outputs.tag_name }}' \
+            -f target_commitish='${{ needs.release-please.outputs.sha }}' \
+            --jq .body > release-notes.md
+      - name: Publish draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release edit "${{ needs.release-please.outputs.tag_name }}" \
+            --draft=false \
+            --repo "${{ github.repository }}" \
+            --notes-file release-notes.md
